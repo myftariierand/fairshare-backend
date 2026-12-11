@@ -3,10 +3,9 @@ import * as bcrypt from 'bcrypt';
 
 import { DatabaseService } from 'src/database/database.service';
 import { EmailService } from 'src/email/email.service';
+import { sendInBackground } from 'src/email/send-in-background';
 
 import { Prisma, User } from '@prisma/client';
-
-import { renderTemplate } from 'templates/render-template';
 
 const MIN_SEARCH_LENGTH = 2;
 
@@ -56,6 +55,7 @@ export class UsersService {
       where: {
         id: { not: userId },
         role: 'USER',
+        deletedAt: null,
         OR: [
           { name: { contains: q, mode: 'insensitive' } },
           // From the start only, so a search for "@gmail.com" can't list everyone on Gmail
@@ -102,24 +102,31 @@ export class UsersService {
 
     const user = await this.prisma.user.create({ data });
 
-    const html = renderTemplate('new-user-registered', {
-      name: user.name,
-      email: user.email,
-      registeredAt: user.createdAt,
-      provider: user.provider,
-    });
+    const to = process.env.NOTIFICATION_EMAIL;
 
-    this.emailService
-      .sendEmail({
-        to: 'myftarierand@gmail.com',
-        subject: `New user registered`,
-        html,
-      })
-      .catch((err) => {
-        this.logger?.error('Failed to send new-user notification email', err);
-      });
+    if (to) {
+      sendInBackground(
+        this.emailService,
+        this.logger,
+        to,
+        'new-user-registered',
+        {
+          name: user.name,
+          email: user.email,
+          registeredAt: user.createdAt,
+          provider: user.provider,
+        },
+      );
+    }
 
     return user;
+  }
+
+  private sendWelcome(user: User) {
+    sendInBackground(this.emailService, this.logger, user.email, 'welcome', {
+      email: user.email,
+      name: user.name,
+    });
   }
 
   // Google has confirmed who owns this email, which an unverified account never proved. Anyone
@@ -130,12 +137,16 @@ export class UsersService {
     const user = await this.findUnique({ email: normalizedEmail });
 
     if (!user) {
-      return this.create({
+      const created = await this.create({
         name,
         email: normalizedEmail,
         provider: 'google',
         emailVerified: true,
       });
+
+      this.sendWelcome(created);
+
+      return created;
     }
 
     if (user.emailVerified) return user;
@@ -146,20 +157,11 @@ export class UsersService {
         data: { password: null, provider: 'google', emailVerified: true },
       }),
       this.prisma.refreshToken.deleteMany({ where: { userId: user.id } }),
+      this.prisma.deviceToken.deleteMany({ where: { userId: user.id } }),
     ]);
 
-    return updated;
-  }
+    this.sendWelcome(updated);
 
-  async findFriendRequests(userId: string) {
-    try {
-      return await this.prisma.friendships.findMany({
-        where: {
-          receiverId: userId,
-        },
-      });
-    } catch (error) {
-      console.log(error);
-    }
+    return updated;
   }
 }

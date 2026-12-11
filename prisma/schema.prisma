@@ -29,6 +29,7 @@ model User {
   emailVerificationOtp EmailVerificationOtp?
   provider             String                @default("local")
   role                 Role                  @default(USER)
+  deletedAt            DateTime?
   tasks                Task[]
   deviceTokens         DeviceToken[]
   refreshTokens        RefreshToken[]
@@ -50,6 +51,8 @@ model Group {
   activityLog    ActivityLog[]
   remainingDebts Int               @default(0)
   tasks          Task[]
+
+  @@index([createdById])
 }
 
 model GroupMember {
@@ -61,6 +64,7 @@ model GroupMember {
   user     User     @relation(fields: [userId], references: [id])
 
   @@unique([groupId, userId])
+  @@index([userId])
 }
 
 model GroupInvitation {
@@ -76,24 +80,32 @@ model GroupInvitation {
   sender     User             @relation("GroupInvitationSender", fields: [senderId], references: [id])
 
   @@unique([groupId, receiverId])
+  @@index([receiverId])
+  @@index([senderId])
 }
 
 model Transaction {
-  id          String               @id @default(uuid())
-  amount      Decimal              @db.Decimal(10, 2)
-  description String
-  type        TransactionType      @default(EXPENSE)
-  category    TransactionCategory? @default(OTHER)
-  createdAt   DateTime             @default(now())
-  updatedAt   DateTime             @updatedAt
-  groupId     String
-  paidById    String
-  createdById String
-  createdBy   User                 @relation("CreatedBy", fields: [createdById], references: [id])
-  group       Group                @relation(fields: [groupId], references: [id], onDelete: Cascade)
-  paidBy      User                 @relation("PaidBy", fields: [paidById], references: [id])
-  splits      TransactionSplit[]
-  activityLog ActivityLog[]
+  id             String               @id @default(uuid())
+  amount         Decimal              @db.Decimal(10, 2)
+  description    String
+  type           TransactionType      @default(EXPENSE)
+  category       TransactionCategory? @default(OTHER)
+  createdAt      DateTime             @default(now())
+  updatedAt      DateTime             @updatedAt
+  groupId        String
+  paidById       String
+  createdById    String
+  idempotencyKey String?
+  createdBy      User                 @relation("CreatedBy", fields: [createdById], references: [id])
+  group          Group                @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  paidBy         User                 @relation("PaidBy", fields: [paidById], references: [id])
+  splits         TransactionSplit[]
+  activityLog    ActivityLog[]
+
+  @@unique([createdById, idempotencyKey])
+  @@index([groupId, createdAt])
+  @@index([paidById])
+  @@index([createdById])
 }
 
 model TransactionSplit {
@@ -105,6 +117,7 @@ model TransactionSplit {
   user          User        @relation(fields: [userId], references: [id])
 
   @@unique([userId, transactionId])
+  @@index([transactionId])
 }
 
 model Friendships {
@@ -118,6 +131,7 @@ model Friendships {
   sender     User             @relation("FriendshipSender", fields: [senderId], references: [id])
 
   @@unique([senderId, receiverId])
+  @@index([receiverId])
 }
 
 model ActivityLog {
@@ -138,6 +152,7 @@ model ActivityLog {
   @@index([groupId])
   @@index([transactionId])
   @@index([targetUserId])
+  @@index([createdAt])
 }
 
 model Task {
@@ -153,6 +168,7 @@ model Task {
   updatedAt   DateTime @updatedAt
 
   @@index([groupId])
+  @@index([createdById])
 }
 
 enum FriendshipStatus {
@@ -177,6 +193,8 @@ enum ActivityAction {
   USER_UPDATED_PROFILE
   USER_CHANGED_PASSWORD
   USER_EMAIL_VERIFIED
+  USER_DELETED
+  ADMIN_RESET_PASSWORD
   FRIENDSHIP_REQUEST_SENT
   FRIENDSHIP_REQUEST_ACCEPTED
   FRIENDSHIP_REQUEST_REJECTED

@@ -2,7 +2,6 @@ import {
   BadRequestException,
   ForbiddenException,
   Injectable,
-  InternalServerErrorException,
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaClientKnownRequestError } from '@prisma/client/runtime/library';
@@ -15,7 +14,11 @@ import { PushService } from 'src/devices/push.service';
 
 import { SseEventType } from 'src/types/sse';
 
-import { toMinorUnit } from 'src/helpers/conversion-helpers';
+import {
+  balanceOf,
+  fitsCurrency,
+  toMinorUnit,
+} from 'src/helpers/conversion-helpers';
 import { TransactionCategory, TransactionType } from '@prisma/client';
 
 @Injectable()
@@ -47,16 +50,7 @@ export class TransactionsService {
         type,
         category,
       }) => {
-        const userSplit = splits.find((split) => split.userId === userId);
-
-        const balance =
-          paidById === userId
-            ? splits.reduce(
-                (sum, split) =>
-                  sum + (split.userId !== userId ? split.amount.toNumber() : 0),
-                0,
-              )
-            : -(userSplit?.amount.toNumber() ?? 0);
+        const balance = balanceOf(userId, paidById, splits);
 
         return {
           id,
@@ -73,29 +67,23 @@ export class TransactionsService {
   }
 
   async findTransactionById(userId: string, id: string) {
-    try {
-      const transaction = await this.prisma.transaction.findUnique({
-        where: {
-          id,
-          group: { members: { some: { userId } } },
+    const transaction = await this.prisma.transaction.findUnique({
+      where: {
+        id,
+        group: { members: { some: { userId } } },
+      },
+      include: {
+        paidBy: true,
+        createdBy: true,
+        splits: {
+          include: { user: true },
         },
-        include: {
-          paidBy: true,
-          createdBy: true,
-          splits: {
-            include: { user: true },
-          },
-        },
-      });
+      },
+    });
 
-      if (!transaction) throw new NotFoundException();
+    if (!transaction) throw new NotFoundException();
 
-      return transaction;
-    } catch (error) {
-      throw new InternalServerErrorException('Something Went Wrong', {
-        cause: error,
-      });
-    }
+    return transaction;
   }
 
   async createTransaction(
@@ -106,8 +94,9 @@ export class TransactionsService {
     description: string,
     paidBy: string,
     splits: { userId: string; amount: number }[],
+    idempotencyKey?: string,
   ) {
-    const { foundGroup, groupMembersIds, transaction } =
+    const { foundGroup, groupMembersIds, transaction, repeated } =
       await this.groupDebtService.withGroupLock(groupId, async (tx) => {
         const foundGroup = await tx.group.findUnique({
           where: { id: groupId },
@@ -121,6 +110,22 @@ export class TransactionsService {
         if (!groupMembersIds.includes(userId))
           throw new ForbiddenException('You are not a member of this group');
 
+        // The group lock means a repeat sent at the same moment waits here for the first to finish.
+        // A key used in another group fails on the unique index instead.
+        const existing =
+          idempotencyKey &&
+          (await tx.transaction.findFirst({
+            where: { groupId, createdById: userId, idempotencyKey },
+          }));
+        if (existing) {
+          return {
+            foundGroup,
+            groupMembersIds,
+            transaction: existing,
+            repeated: true,
+          };
+        }
+
         const userIds = [paidBy, ...splits.map((split) => split.userId)];
         const allUsersAreMembers = userIds.every((userId) =>
           groupMembersIds.includes(userId),
@@ -132,6 +137,8 @@ export class TransactionsService {
 
         this.assertNoDuplicateSplits(splits);
 
+        this.assertFitsCurrency(amount, splits, foundGroup.currency);
+
         const unitAmount = toMinorUnit(amount, foundGroup.currency);
         const splitsTotal = splits.reduce(
           (acc, curr) => acc + toMinorUnit(curr.amount, foundGroup.currency),
@@ -139,7 +146,7 @@ export class TransactionsService {
         );
 
         if (splitsTotal !== unitAmount)
-          throw new ForbiddenException(
+          throw new BadRequestException(
             'The sum of the splits must be equal to total amount',
           );
 
@@ -148,6 +155,7 @@ export class TransactionsService {
             amount,
             category,
             description,
+            idempotencyKey,
             createdBy: {
               connect: {
                 id: userId,
@@ -182,8 +190,10 @@ export class TransactionsService {
 
         await this.groupDebtService.updateRemainingDebts(groupId, tx);
 
-        return { foundGroup, groupMembersIds, transaction };
+        return { foundGroup, groupMembersIds, transaction, repeated: false };
       });
+
+    if (repeated) return transaction;
 
     const member = foundGroup.members.find(
       (member) => member.userId === userId,
@@ -219,7 +229,7 @@ export class TransactionsService {
     paidBy: string,
     splits: { userId: string; amount: number }[],
   ) {
-    const { foundGroup, groupMemebersIds, transaction } =
+    const { foundGroup, groupMembersIds, transaction } =
       await this.groupDebtService.withGroupLock(groupId, async (tx) => {
         const foundGroup = await tx.group.findUnique({
           where: { id: groupId },
@@ -227,10 +237,10 @@ export class TransactionsService {
         });
         if (!foundGroup) throw new NotFoundException('Group not found');
 
-        const groupMemebersIds = foundGroup.members.map(
+        const groupMembersIds = foundGroup.members.map(
           (member) => member.userId,
         );
-        if (!groupMemebersIds.includes(userId))
+        if (!groupMembersIds.includes(userId))
           throw new ForbiddenException('You are not a member of this group');
 
         // The membership check above is only about this group, so the expense must belong to it.
@@ -244,13 +254,13 @@ export class TransactionsService {
         this.assertCanManage(existing, foundGroup.createdById, userId);
 
         // Someone who has left can stay on an old expense, but can't be added to one
-        if (paidBy !== existing.paidById && !groupMemebersIds.includes(paidBy))
+        if (paidBy !== existing.paidById && !groupMembersIds.includes(paidBy))
           throw new ForbiddenException(
             'The payer must be a member of the group',
           );
 
         const allowedInSplits = new Set([
-          ...groupMemebersIds,
+          ...groupMembersIds,
           ...existing.splits.map((split) => split.userId),
         ]);
         if (!splits.every((split) => allowedInSplits.has(split.userId)))
@@ -260,6 +270,8 @@ export class TransactionsService {
 
         this.assertNoDuplicateSplits(splits);
 
+        this.assertFitsCurrency(amount, splits, foundGroup.currency);
+
         const unitAmount = toMinorUnit(amount, foundGroup.currency);
         const splitsTotal = splits.reduce(
           (acc, curr) => acc + toMinorUnit(curr.amount, foundGroup.currency),
@@ -267,7 +279,7 @@ export class TransactionsService {
         );
 
         if (splitsTotal !== unitAmount)
-          throw new ForbiddenException(
+          throw new BadRequestException(
             'The sum of the splits must be equal to total amount',
           );
 
@@ -300,10 +312,10 @@ export class TransactionsService {
           tx,
         );
 
-        return { foundGroup, groupMemebersIds, transaction };
+        return { foundGroup, groupMembersIds, transaction };
       });
 
-    const receivers = groupMemebersIds.filter((id) => id !== userId);
+    const receivers = groupMembersIds.filter((id) => id !== userId);
     const updater = foundGroup.members.find(
       (member) => member.userId === userId,
     );
@@ -409,6 +421,18 @@ export class TransactionsService {
       }
 
       throw error;
+    }
+  }
+
+  private assertFitsCurrency(
+    amount: number,
+    splits: { amount: number }[],
+    currency: string,
+  ) {
+    const amounts = [amount, ...splits.map((split) => split.amount)];
+
+    if (!amounts.every((value) => fitsCurrency(value, currency))) {
+      throw new BadRequestException(`${currency} amounts can't have decimals`);
     }
   }
 

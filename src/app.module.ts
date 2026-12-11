@@ -1,8 +1,10 @@
 import { Module } from '@nestjs/common';
-import { APP_GUARD, APP_INTERCEPTOR, APP_PIPE } from '@nestjs/core';
+import { APP_FILTER, APP_GUARD, APP_PIPE } from '@nestjs/core';
 import { ConfigModule } from '@nestjs/config';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
-import { ZodSerializerInterceptor, ZodValidationPipe } from 'nestjs-zod';
+
+import { PrismaExceptionFilter } from 'src/prisma-exception.filter';
+import { HealthController } from 'src/health.controller';
 
 import { DatabaseModule } from 'src/database/database.module';
 import { SseModule } from 'src/sse/sse.module';
@@ -17,11 +19,12 @@ import { CloudinaryModule } from 'src/cloudinary/cloudinary.module';
 import { BugReportsModule } from 'src/bug-reports/bug-reports.module';
 import { AdminModule } from 'src/admin/admin.module';
 import { TasksModule } from 'src/tasks/tasks.module';
-import { DevicesModule } from 'src/devices/devices.modules';
+import { DevicesModule } from 'src/devices/devices.module';
 
 import { AuthGuard } from 'src/auth/auth.guard';
 import { throttlerOptions } from 'src/throttling';
 import { validateEnv } from 'src/env.validation';
+import { RequestValidationPipe } from 'src/request-validation.pipe';
 
 @Module({
   imports: [
@@ -42,12 +45,13 @@ import { validateEnv } from 'src/env.validation';
     TasksModule,
     DevicesModule,
   ],
+  controllers: [HealthController],
   providers: [
-    { provide: APP_PIPE, useClass: ZodValidationPipe },
+    { provide: APP_PIPE, useClass: RequestValidationPipe },
     { provide: APP_GUARD, useClass: AuthGuard },
     // After AuthGuard, which sets the user id that logged-in requests are counted by
     { provide: APP_GUARD, useClass: ThrottlerGuard },
-    { provide: APP_INTERCEPTOR, useClass: ZodSerializerInterceptor },
+    { provide: APP_FILTER, useClass: PrismaExceptionFilter },
   ],
 })
 export class AppModule {}

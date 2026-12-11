@@ -1,17 +1,12 @@
-import * as crypto from 'crypto';
-
-import {
-  BadRequestException,
-  ForbiddenException,
-  Injectable,
-  Logger,
-} from '@nestjs/common';
-import { generateOtp } from 'src/auth/otp.util';
+import { Injectable, Logger } from '@nestjs/common';
+import { generateOtp, hashOtp, OTP_EXPIRY_MINUTES } from 'src/auth/otp.util';
 
 import { DatabaseService } from 'src/database/database.service';
+import { renderEmail } from 'src/email/email.catalog';
 import { EmailService } from 'src/email/email.service';
+import { sendInBackground } from 'src/email/send-in-background';
 import { ActivityLogsService } from 'src/activity-logs/activity.service';
-import { User } from '@prisma/client';
+import { Prisma, User } from '@prisma/client';
 
 @Injectable()
 export class OtpService {
@@ -25,33 +20,72 @@ export class OtpService {
     private activityLogsService: ActivityLogsService,
   ) {}
 
-  async sendOtp(user: User): Promise<void> {
-    const existing = await this.prisma.emailVerificationOtp.findUnique({
-      where: { userId: user.id },
+  // For public endpoints. Not awaited: waiting for the email, or failing with it, would give away
+  // that the account exists.
+  sendOtpInBackground(user: User): void {
+    this.sendOtp(user).catch((error) => {
+      this.logger.error('Failed to send verification OTP', error);
     });
+  }
 
-    if (existing) {
-      const sinceLastSent = Date.now() - existing.updatedAt.getTime();
-      if (sinceLastSent < this.RESEND_COOLDOWN_MS) {
-        throw new BadRequestException(
-          'Please wait before requesting another code.',
-        );
-      }
-    }
+  async sendOtp(user: User): Promise<void> {
+    // Silent, like the cooldown below: this route is public, and anyone could otherwise send codes
+    // to an address that has no use for them
+    if (user.emailVerified) return;
 
     const { otp, hashedOtp, expiresAt } = generateOtp();
 
-    await this.prisma.emailVerificationOtp.upsert({
-      where: { userId: user.id },
-      create: { userId: user.id, otpHash: hashedOtp, expiresAt },
-      update: { otpHash: hashedOtp, expiresAt, attempts: 0 },
+    // Replaced only if the last one is old enough, in one statement, so requests at the same moment
+    // can't all see that it's fine to send
+    const { count } = await this.prisma.emailVerificationOtp.updateMany({
+      where: {
+        userId: user.id,
+        updatedAt: { lt: new Date(Date.now() - this.RESEND_COOLDOWN_MS) },
+      },
+      data: { otpHash: hashedOtp, expiresAt, attempts: 0 },
     });
 
-    await this.emailService.sendEmail({
-      to: user.email,
-      subject: 'Your OTP Code',
-      html: `Your OTP code is: ${otp}`,
-    });
+    if (!count) {
+      try {
+        await this.prisma.emailVerificationOtp.create({
+          data: { userId: user.id, otpHash: hashedOtp, expiresAt },
+        });
+      } catch (error) {
+        // One already exists, so this is inside the cooldown. Silent, because an error here would
+        // only ever appear for an email that has an account.
+        if (
+          error instanceof Prisma.PrismaClientKnownRequestError &&
+          error.code === 'P2002'
+        ) {
+          return;
+        }
+
+        throw error;
+      }
+    }
+
+    try {
+      await this.emailService.sendEmail({
+        to: user.email,
+        ...renderEmail('verify-email', {
+          email: user.email,
+          code: otp,
+          expiresInMinutes: OTP_EXPIRY_MINUTES,
+        }),
+      });
+    } catch (error) {
+      // Nobody received this code, so the cooldown shouldn't hold back the next request
+      await this.prisma.emailVerificationOtp
+        .updateMany({
+          where: { userId: user.id, otpHash: hashedOtp },
+          data: { updatedAt: new Date(0) },
+        })
+        .catch((resetError) => {
+          this.logger.error('Failed to reset OTP cooldown', resetError);
+        });
+
+      throw error;
+    }
   }
 
   async verifyOtp(user: User, otp: string): Promise<boolean> {
@@ -68,43 +102,48 @@ export class OtpService {
       data: { attempts: { increment: 1 } },
     });
 
-    if (!count) {
-      const record = await this.prisma.emailVerificationOtp.findUnique({
-        where: { userId: user.id },
+    // Too many attempts looks like a wrong code, because a distinct error would only ever appear
+    // for an email that has an account
+    if (!count) return false;
+
+    const hashedInput = hashOtp(otp);
+
+    const { verified, firstTime } = await this.prisma.$transaction(
+      async (tx) => {
+        // The code is used up here, so the same code sent twice only counts once
+        const { count: matched } = await tx.emailVerificationOtp.deleteMany({
+          where: { userId: user.id, otpHash: hashedInput },
+        });
+
+        if (!matched) return { verified: false, firstTime: false };
+
+        // A code from before the account was verified, say through Google, can still be used
+        const { count: firstTime } = await tx.user.updateMany({
+          where: { id: user.id, emailVerified: false },
+          data: { emailVerified: true },
+        });
+
+        if (firstTime) {
+          await this.activityLogsService.createActivityLog(
+            {
+              user: { connect: { id: user.id } },
+              action: 'USER_EMAIL_VERIFIED',
+            },
+            tx,
+          );
+        }
+
+        return { verified: true, firstTime: !!firstTime };
+      },
+    );
+
+    if (firstTime) {
+      sendInBackground(this.emailService, this.logger, user.email, 'welcome', {
+        email: user.email,
+        name: user.name,
       });
-
-      if (record && record.expiresAt >= now) {
-        throw new ForbiddenException(
-          'Too many attempts. Please request a new code.',
-        );
-      }
-
-      return false;
     }
 
-    const hashedInput = crypto.createHash('sha256').update(otp).digest('hex');
-
-    return this.prisma.$transaction(async (tx) => {
-      // The code is used up here, so the same code sent twice only counts once
-      const { count: matched } = await tx.emailVerificationOtp.deleteMany({
-        where: { userId: user.id, otpHash: hashedInput },
-      });
-
-      if (!matched) return false;
-
-      await tx.user.update({
-        where: { id: user.id },
-        data: { emailVerified: true },
-      });
-      await this.activityLogsService.createActivityLog(
-        {
-          user: { connect: { id: user.id } },
-          action: 'USER_EMAIL_VERIFIED',
-        },
-        tx,
-      );
-
-      return true;
-    });
+    return verified;
   }
 }

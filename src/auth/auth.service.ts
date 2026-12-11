@@ -3,31 +3,45 @@ import {
   HttpException,
   Injectable,
   UnauthorizedException,
-  NotFoundException,
   ForbiddenException,
   BadRequestException,
   Logger,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { Prisma, Role, User } from '@prisma/client';
-import { Request, Response } from 'express';
+import { CookieOptions, Request, Response } from 'express';
 import * as bcrypt from 'bcrypt';
-import { createHash } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import { OAuth2Client } from 'google-auth-library';
 
 import { LoginDto, RegisterDto } from 'src/auth/schema';
 
 import { UsersService } from 'src/users/users.service';
+import { AccountDeletionService } from 'src/users/account-deletion.service';
 import { DatabaseService } from 'src/database/database.service';
+import { renderEmail } from 'src/email/email.catalog';
 import { EmailService } from 'src/email/email.service';
+import { sendInBackground } from 'src/email/send-in-background';
 import { ActivityLogsService } from 'src/activity-logs/activity.service';
 
-import { renderTemplate } from 'templates/render-template';
 import { OtpService } from 'src/otp/otp.service';
 import {
   REFRESH_TOKEN_EXPIRY_MS,
   RefreshTokenService,
 } from 'src/auth/refresh-token.service';
+
+// Shared so clearing the cookie can't miss because its options differ from when it was set
+const REFRESH_COOKIE_OPTIONS: CookieOptions = {
+  httpOnly: true,
+  secure: true,
+  sameSite: 'none',
+};
+
+// Compared against when there's no real password to check. Nothing can match it.
+const DUMMY_PASSWORD_HASH = bcrypt.hashSync(
+  randomBytes(32).toString('hex'),
+  10,
+);
 
 @Injectable()
 export class AuthService {
@@ -37,6 +51,7 @@ export class AuthService {
   private readonly ACCESS_TOKEN_EXPIRY = '15m';
 
   constructor(
+    private accountDeletionService: AccountDeletionService,
     private usersService: UsersService,
     private jwtService: JwtService,
     private prisma: DatabaseService,
@@ -63,12 +78,18 @@ export class AuthService {
     };
   }
 
+  // Always does the slow hash check. Skipping it when there's no password to compare would make
+  // unknown emails answer visibly faster, which tells anyone which addresses have accounts.
+  private async passwordMatches(password: string, hash?: string | null) {
+    const matches = await bcrypt.compare(password, hash ?? DUMMY_PASSWORD_HASH);
+
+    return !!hash && matches;
+  }
+
   private setRefreshCookie(response: Response, refreshToken: string) {
     response.cookie('jwt', refreshToken, {
-      httpOnly: true,
-      secure: true,
+      ...REFRESH_COOKIE_OPTIONS,
       maxAge: REFRESH_TOKEN_EXPIRY_MS,
-      sameSite: 'none',
     });
   }
 
@@ -86,20 +107,18 @@ export class AuthService {
       { omit: { password: false } },
     );
 
-    if (!user)
-      throw new NotFoundException(
-        'It seems you don’t have an account with us. Please register to get started.',
-      );
+    const passMatch = await this.passwordMatches(
+      loginDto.password,
+      user?.password,
+    );
 
-    const { password, ...rest } = user;
-
-    const passMatch =
-      password !== null && (await bcrypt.compare(loginDto.password, password));
-
-    if (!passMatch)
+    if (!user || !passMatch)
       throw new UnauthorizedException(
         'Invalid email or password. Please check your credentials.',
       );
+
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    const { password, ...rest } = user;
 
     const { accessToken, refreshToken } = await this.issueTokens(user.id);
 
@@ -189,20 +208,51 @@ export class AuthService {
     }
   }
 
-  async logout(refreshToken: string, response: Response) {
+  // Asked again here because someone holding an unlocked device shouldn't be able to do this
+  async deleteAccount(
+    userId: string,
+    password: string | undefined,
+    response: Response,
+  ) {
+    const user = await this.usersService.findUnique(
+      { id: userId },
+      { omit: { password: false } },
+    );
+
+    // Matches the clients, which only ask accounts that sign in with a password
+    if (
+      user?.provider === 'local' &&
+      user.password &&
+      !(await bcrypt.compare(password ?? '', user.password))
+    ) {
+      throw new ForbiddenException('Incorrect password');
+    }
+
+    await this.accountDeletionService.deleteAccount(userId, userId);
+
+    response.clearCookie('jwt', REFRESH_COOKIE_OPTIONS);
+
+    return { message: 'Account deleted' };
+  }
+
+  async logout(refreshToken: string, deviceToken: unknown, response: Response) {
     if (!refreshToken)
       throw new HttpException(
         { status: HttpStatus.NO_CONTENT },
         HttpStatus.NO_CONTENT,
       );
 
-    await this.refreshTokens.revokeSession(refreshToken);
+    const userId = await this.refreshTokens.revokeSession(refreshToken);
 
-    response.clearCookie('jwt', {
-      httpOnly: true,
-      secure: true,
-      sameSite: 'none',
-    });
+    // Only a real session of the owner can do this, so the route being public gives nothing away.
+    // Otherwise a signed-out phone keeps showing that person's notifications.
+    if (userId && typeof deviceToken === 'string') {
+      await this.prisma.deviceToken.deleteMany({
+        where: { token: deviceToken, userId },
+      });
+    }
+
+    response.clearCookie('jwt', REFRESH_COOKIE_OPTIONS);
 
     return { message: 'Cookie cleared' };
   }
@@ -268,7 +318,7 @@ export class AuthService {
       };
     }>;
 
-    if (!user) return null;
+    if (!user) throw new UnauthorizedException();
 
     const friends = [
       ...user.friendshipsReceiver.filter(
@@ -346,7 +396,7 @@ export class AuthService {
 
     const hashedPwd = await bcrypt.hash(newPassword, 10);
 
-    return this.prisma.$transaction(async (tx) => {
+    const updated = await this.prisma.$transaction(async (tx) => {
       const res = await tx.user.update({
         where: { id: userId },
         data: { password: hashedPwd },
@@ -364,6 +414,23 @@ export class AuthService {
 
       return res;
     });
+
+    // An unverified address might not belong to whoever typed it in at sign-up
+    if (user.emailVerified) {
+      sendInBackground(
+        this.emailService,
+        this.logger,
+        user.email,
+        'password-notice',
+        {
+          email: user.email,
+          variant: user.password === null ? 'added' : 'changed',
+          changedAt: new Date(),
+        },
+      );
+    }
+
+    return updated;
   }
 
   async updateProfile(id: string, data: Prisma.UserUpdateInput): Promise<User> {
@@ -404,9 +471,16 @@ export class AuthService {
   }
 
   private async verifyResetTokenForUser(token: string) {
-    const decoded = await this.jwtService.verifyAsync(token, {
-      secret: process.env.RESET_PASSWORD_SECRET,
-    });
+    const invalidToken = () =>
+      new ForbiddenException('Invalid or expired token');
+
+    const decoded = await this.jwtService
+      .verifyAsync(token, { secret: process.env.RESET_PASSWORD_SECRET })
+      .catch(() => {
+        throw invalidToken();
+      });
+
+    if (typeof decoded.id !== 'string') throw invalidToken();
 
     const user = await this.usersService.findUnique(
       { id: decoded.id },
@@ -414,7 +488,7 @@ export class AuthService {
     );
 
     if (!user || decoded.pwd !== this.passwordFingerprint(user.password)) {
-      throw new ForbiddenException('Invalid or expired token');
+      throw invalidToken();
     }
 
     return user;
@@ -426,29 +500,37 @@ export class AuthService {
       { omit: { password: false } },
     );
 
+    // Not awaited: waiting for the email, or failing with it, would give away that the account exists
     if (user) {
-      const resetToken = await this.jwtService.signAsync(
-        { id: user.id, pwd: this.passwordFingerprint(user.password) },
-        {
-          secret: process.env.RESET_PASSWORD_SECRET,
-          expiresIn: '1h',
-        },
-      );
-
-      const resetUrl = `${process.env.CLIENT_ORIGIN}/reset-password?token=${resetToken}`;
-
-      const html = renderTemplate('reset-password', { resetUrl });
-
-      await this.emailService.sendEmail({
-        to: user.email,
-        subject: `FairShare Password Reset`,
-        html,
+      this.sendResetEmail(user).catch((error) => {
+        this.logger.error('Failed to send password reset email', error);
       });
     }
 
     return {
       message: 'If the account exists, a reset email has been sent.',
     };
+  }
+
+  private async sendResetEmail(user: User) {
+    const resetToken = await this.jwtService.signAsync(
+      { id: user.id, pwd: this.passwordFingerprint(user.password) },
+      {
+        secret: process.env.RESET_PASSWORD_SECRET,
+        expiresIn: '1h',
+      },
+    );
+
+    const resetUrl = `${process.env.CLIENT_ORIGIN}/reset-password?token=${resetToken}`;
+
+    await this.emailService.sendEmail({
+      to: user.email,
+      ...renderEmail('reset-password', {
+        email: user.email,
+        resetUrl,
+        hasPassword: user.password !== null,
+      }),
+    });
   }
 
   async resetPassword(
@@ -466,24 +548,28 @@ export class AuthService {
       );
     }
 
-    try {
-      const user = await this.verifyResetTokenForUser(token);
+    const user = await this.verifyResetTokenForUser(token);
 
-      const hashedPwd = await bcrypt.hash(newPassword, 10);
+    const hashedPwd = await bcrypt.hash(newPassword, 10);
 
-      await this.prisma.$transaction(async (tx) => {
-        await tx.user.update({
-          where: { id: user.id },
-          data: { password: hashedPwd },
-        });
-
-        await this.refreshTokens.revokeAll(user.id, undefined, tx);
+    await this.prisma.$transaction(async (tx) => {
+      await tx.user.update({
+        where: { id: user.id },
+        data: { password: hashedPwd },
       });
 
-      return { message: 'Password reset successfully' };
-    } catch (error: any) {
-      throw new ForbiddenException('Invalid or expired token');
-    }
+      await this.refreshTokens.revokeAll(user.id, undefined, tx);
+    });
+
+    sendInBackground(
+      this.emailService,
+      this.logger,
+      user.email,
+      'password-notice',
+      { email: user.email, variant: 'reset', changedAt: new Date() },
+    );
+
+    return { message: 'Password reset successfully' };
   }
 
   async verifyResetToken(token: string) {
@@ -491,8 +577,12 @@ export class AuthService {
       await this.verifyResetTokenForUser(token);
 
       return { valid: true };
-    } catch (error: any) {
-      throw new UnauthorizedException('Invalid or expired token');
+    } catch (error) {
+      if (error instanceof ForbiddenException) {
+        throw new UnauthorizedException('Invalid or expired token');
+      }
+
+      throw error;
     }
   }
 
@@ -507,12 +597,11 @@ export class AuthService {
     const invalidCreds = () =>
       new UnauthorizedException('Invalid email or password.');
 
-    if (!user) throw invalidCreds();
-
-    const passMatch =
-      user.password !== null &&
-      (await bcrypt.compare(loginDto.password, user.password));
-    if (!passMatch) throw invalidCreds();
+    const passMatch = await this.passwordMatches(
+      loginDto.password,
+      user?.password,
+    );
+    if (!user || !passMatch) throw invalidCreds();
 
     if (user.role !== Role.ADMIN) {
       // Log this — repeated hits are a signal someone's probing for admin access.
@@ -533,12 +622,6 @@ export class AuthService {
         role: user.role,
       },
     };
-  }
-
-  async me(userId: string) {
-    const user = await this.usersService.findUnique({ id: userId });
-    if (!user) throw new NotFoundException('User not found');
-    return { id: user.id, name: user.name, email: user.email, role: user.role };
   }
 
   async loginWithGoogleIdToken(idToken: string) {

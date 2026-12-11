@@ -18,6 +18,7 @@ import { Cookies, Public } from 'src/auth/auth.decorators';
 
 import {
   ChangePasswordDto,
+  DeleteAccountDto,
   ForgotPasswordDto,
   GoogleMobileLoginDto,
   LoginDto,
@@ -25,6 +26,7 @@ import {
   ResetPasswordDto,
   UpdateProfileDto,
   VerifyOtpDtoClass,
+  VerifyResetTokenQueryDto,
   RequestOtpDtoClass,
 } from 'src/auth/schema';
 import { User } from '@prisma/client';
@@ -87,20 +89,25 @@ export class AuthController {
   logout(
     @Cookies('jwt') cookieToken: string,
     @Body('refreshToken') bodyToken: string,
+    @Body('deviceToken') deviceToken: unknown,
     @Res({ passthrough: true }) response: Response,
   ) {
-    return this.authService.logout(cookieToken ?? bodyToken, response);
+    return this.authService.logout(
+      cookieToken ?? bodyToken,
+      deviceToken,
+      response,
+    );
   }
 
   @Get('profile')
-  getProfile(@Req() req) {
+  getProfile(@Req() req: { id: string }) {
     return this.authService.getProfile(req.id);
   }
 
   @ThrottleByClient(10)
   @Post('change-password')
   async changePassword(
-    @Req() req,
+    @Req() req: { id: string },
     @Cookies('jwt') cookieToken: string,
     @Body()
     { password, newPassword, confirmPassword, refreshToken }: ChangePasswordDto,
@@ -112,6 +119,17 @@ export class AuthController {
       confirmPassword,
       cookieToken ?? refreshToken,
     );
+  }
+
+  @ThrottleByClient(5)
+  @HttpCode(HttpStatus.OK)
+  @Post('delete-account')
+  deleteAccount(
+    @Req() req: { id: string },
+    @Body() { password }: DeleteAccountDto,
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    return this.authService.deleteAccount(req.id, password, response);
   }
 
   @Public()
@@ -134,13 +152,13 @@ export class AuthController {
   @Public()
   @ThrottleByClient(20)
   @Get('verify-reset-token')
-  async verifyResetToken(@Query() { token }: { token: string }) {
+  async verifyResetToken(@Query() { token }: VerifyResetTokenQueryDto) {
     return this.authService.verifyResetToken(token);
   }
 
   @Post('update-profile')
   async updateProfile(
-    @UserId() userId,
+    @UserId() userId: string,
     @Body() body: UpdateProfileDto,
   ): Promise<User> {
     return this.authService.updateProfile(userId, body);
@@ -156,7 +174,7 @@ export class AuthController {
   @Get('google/callback')
   @UseGuards(AuthGuard('google'))
   @Public()
-  async googleAuthCallback(@Req() req, @Res() res: Response) {
+  async googleAuthCallback(@Req() req: { user: User }, @Res() res: Response) {
     await this.authService.googleLogin(req.user, res);
   }
 
@@ -177,7 +195,7 @@ export class AuthController {
     });
 
     if (user) {
-      await this.otpService.sendOtp(user);
+      this.otpService.sendOtpInBackground(user);
     }
     return { message: 'If that email is registered, a code has been sent.' };
   }
