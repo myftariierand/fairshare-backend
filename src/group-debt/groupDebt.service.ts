@@ -1,9 +1,10 @@
-import { Injectable } from '@nestjs/common';
+import { ForbiddenException, Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 
 import { DatabaseService } from 'src/database/database.service';
 
 import { BalanceUtil } from 'src/helpers/balance.util';
+import { groupLockState } from 'src/helpers/group-lock';
 
 @Injectable()
 export class GroupDebtService {
@@ -91,5 +92,34 @@ export class GroupDebtService {
         remainingDebts: debts.length,
       },
     });
+  }
+
+  async getLockState(
+    groupId: string,
+    client: Prisma.TransactionClient = this.prisma,
+  ) {
+    const group = await client.group.findUnique({
+      where: { id: groupId },
+      select: {
+        remainingDebts: true,
+        transactions: {
+          orderBy: { createdAt: 'desc' },
+          take: 1,
+          select: { type: true, createdAt: true },
+        },
+      },
+    });
+
+    return groupLockState(group?.remainingDebts ?? 0, group?.transactions[0]);
+  }
+
+  // Call inside withGroupLock, so nothing can be added between this check and the write
+  async assertNotLocked(groupId: string, client: Prisma.TransactionClient) {
+    const { isLocked } = await this.getLockState(groupId, client);
+
+    if (isLocked)
+      throw new ForbiddenException(
+        'This group is settled and locked, so its transactions can no longer change.',
+      );
   }
 }

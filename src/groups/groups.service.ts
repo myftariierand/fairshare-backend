@@ -19,6 +19,7 @@ import { GroupDebtService } from 'src/group-debt/groupDebt.service';
 import { SseEventType } from 'src/types/sse';
 
 import { BalanceUtil } from 'src/helpers/balance.util';
+import { groupLockState } from 'src/helpers/group-lock';
 
 @Injectable()
 export class GroupsService {
@@ -34,7 +35,7 @@ export class GroupsService {
   ) {}
 
   async findMany(userId: string) {
-    return await this.prisma.group.findMany({
+    const groups = await this.prisma.group.findMany({
       where: {
         members: {
           some: {
@@ -46,9 +47,19 @@ export class GroupsService {
         _count: {
           select: { members: true, transactions: true },
         },
+        transactions: {
+          orderBy: { createdAt: 'desc' },
+          take: 1,
+          select: { type: true, createdAt: true },
+        },
       },
       orderBy: { createdAt: 'desc' },
     });
+
+    return groups.map(({ transactions, ...group }) => ({
+      ...group,
+      ...groupLockState(group.remainingDebts, transactions[0]),
+    }));
   }
 
   async findGroupById(userId: string, groupId: string) {
@@ -96,6 +107,16 @@ export class GroupsService {
         balances,
         settlements,
         transactions,
+        ...groupLockState(
+          response.remainingDebts,
+          response.transactions.reduce<
+            (typeof response.transactions)[number] | undefined
+          >(
+            (newest, t) =>
+              !newest || t.createdAt > newest.createdAt ? t : newest,
+            undefined,
+          ),
+        ),
       };
 
       return transformedResponse;

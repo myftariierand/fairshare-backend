@@ -126,6 +126,8 @@ export class TransactionsService {
           };
         }
 
+        await this.groupDebtService.assertNotLocked(groupId, tx);
+
         const userIds = [paidBy, ...splits.map((split) => split.userId)];
         const allUsersAreMembers = userIds.every((userId) =>
           groupMembersIds.includes(userId),
@@ -243,6 +245,8 @@ export class TransactionsService {
         if (!groupMembersIds.includes(userId))
           throw new ForbiddenException('You are not a member of this group');
 
+        await this.groupDebtService.assertNotLocked(groupId, tx);
+
         // The membership check above is only about this group, so the expense must belong to it.
         // Settlements record a payment and can't be edited into something else.
         const existing = await tx.transaction.findFirst({
@@ -359,6 +363,8 @@ export class TransactionsService {
           if (!existing) throw notFound();
 
           this.assertCanManage(existing, existing.group.createdById, userId);
+
+          await this.groupDebtService.assertNotLocked(found.groupId, tx);
 
           const transaction = await tx.transaction.delete({
             where: { id },
@@ -489,6 +495,8 @@ export class TransactionsService {
           });
           if (!group)
             throw new ForbiddenException('You are not a member of this group');
+
+          await this.groupDebtService.assertNotLocked(groupId, tx);
 
           // Only the person owed can mark a debt as paid, and for no more than what is owed
           const debts = await this.groupDebtService.getDebts(groupId, tx);
