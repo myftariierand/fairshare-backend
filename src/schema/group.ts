@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { createZodDto } from 'nestjs-zod';
 
-import { CurrencySchema, NameSchema } from 'src/schema/common';
+import { CurrencySchema, NameSchema, RateSchema } from 'src/schema/common';
 
 const CreateGroupSchema = z.object({
   name: NameSchema,
@@ -19,9 +19,15 @@ const UpdateParamsSchema = z.object({ groupId: z.string().uuid() });
 
 export class UpdateParamsDto extends createZodDto(UpdateParamsSchema) {}
 
+// Left out: keep what's saved. Sent empty: clear it.
+const clearable = <T extends z.ZodTypeAny>(schema: T) =>
+  z.union([z.literal('').transform(() => null), schema]).optional();
+
 const UpdateGroupSchema = z.object({
   name: NameSchema,
   currency: CurrencySchema,
+  settleCurrency: clearable(CurrencySchema),
+  settleRate: clearable(RateSchema),
   // Sent as text because the update request is multipart
   removeCover: z
     .enum(['true', 'false'])

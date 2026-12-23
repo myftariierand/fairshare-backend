@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
@@ -18,8 +19,9 @@ import {
   balanceOf,
   fitsCurrency,
   toMinorUnit,
+  convertAmount,
 } from 'src/helpers/conversion-helpers';
-import { TransactionCategory, TransactionType } from '@prisma/client';
+import { Prisma, TransactionCategory, TransactionType } from '@prisma/client';
 
 @Injectable()
 export class TransactionsService {
@@ -474,6 +476,49 @@ export class TransactionsService {
     }
   }
 
+  // What the settlement was paid as, in the group's settle-up currency. Refused if the client was
+  // showing a currency or rate the group no longer has, so nobody records a payment at a rate they
+  // didn't see.
+  private paidInSettleCurrency(
+    amount: number,
+    paidIn: { currency: string; rate: number },
+    group: {
+      settleCurrency: string | null;
+      settleRate: Prisma.Decimal | null;
+    },
+  ) {
+    if (!group.settleCurrency || !group.settleRate)
+      throw new ConflictException(
+        'This group no longer settles up in another currency.',
+      );
+
+    if (
+      paidIn.currency !== group.settleCurrency ||
+      !group.settleRate.equals(paidIn.rate)
+    )
+      throw new ConflictException(
+        'The settle-up currency or rate has changed. Check the new amount and try again.',
+      );
+
+    const paidAmount = convertAmount(
+      amount,
+      group.settleRate,
+      group.settleCurrency,
+    );
+
+    // Decimal(20, 2) holds up to 18 whole digits
+    if (paidAmount.lte(0) || paidAmount.gte('1e18'))
+      throw new BadRequestException(
+        `This amount can't be shown in ${group.settleCurrency}`,
+      );
+
+    return {
+      paidCurrency: group.settleCurrency,
+      paidAmount,
+      paidRate: group.settleRate,
+    };
+  }
+
   async settle(
     userId: string,
     body: {
@@ -481,9 +526,10 @@ export class TransactionsService {
       amount: number;
       description: string;
       paidBy: string;
+      paidIn?: { currency: string; rate: number };
     },
   ) {
-    const { amount, description, groupId, paidBy } = body;
+    const { amount, description, groupId, paidBy, paidIn } = body;
 
     try {
       const res = await this.groupDebtService.withGroupLock(
@@ -491,10 +537,13 @@ export class TransactionsService {
         async (tx) => {
           const group = await tx.group.findUnique({
             where: { id: groupId, members: { some: { userId } } },
-            select: { currency: true },
+            select: { currency: true, settleCurrency: true, settleRate: true },
           });
           if (!group)
             throw new ForbiddenException('You are not a member of this group');
+
+          const paid =
+            paidIn && this.paidInSettleCurrency(amount, paidIn, group);
 
           await this.groupDebtService.assertNotLocked(groupId, tx);
 
@@ -526,6 +575,7 @@ export class TransactionsService {
               paidBy: { connect: { id: paidBy } },
               splits: { create: { amount, user: { connect: { id: userId } } } },
               type: 'SETTLEMENT',
+              ...paid,
             },
             include: {
               group: { include: { members: true } },

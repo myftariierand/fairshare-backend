@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ConflictException,
   ForbiddenException,
   Injectable,
@@ -234,6 +235,8 @@ export class GroupsService {
             where: { id: groupId },
             select: {
               currency: true,
+              settleCurrency: true,
+              settleRate: true,
               _count: { select: { transactions: true } },
             },
           });
@@ -244,6 +247,28 @@ export class GroupsService {
           ) {
             throw new ConflictException(
               "The currency can't be changed once the group has expenses.",
+            );
+          }
+
+          // What the group ends up with, counting what the request leaves out as kept
+          const settleCurrency =
+            updateGroupDto.settleCurrency === undefined
+              ? current?.settleCurrency
+              : updateGroupDto.settleCurrency;
+          const settleRate =
+            updateGroupDto.settleRate === undefined
+              ? current?.settleRate
+              : updateGroupDto.settleRate;
+
+          if (!settleCurrency !== !settleRate) {
+            throw new BadRequestException(
+              'A settle-up currency needs a rate, and a rate needs a currency.',
+            );
+          }
+
+          if (settleCurrency && settleCurrency === updateGroupDto.currency) {
+            throw new BadRequestException(
+              'The settle-up currency must differ from the group currency.',
             );
           }
 

@@ -33,6 +33,21 @@ export const AmountSchema = z
     'Use at most 2 decimal places',
   );
 
+// What a Decimal(18, 8) column holds: how much of one currency a unit of another buys. Eight places
+// allow for rates like 1 IDR = 0.00005712 EUR. Coerced, because the group update is multipart.
+export const RateSchema = z.coerce
+  .number()
+  .positive()
+  .max(9_999_999_999)
+  .refine(
+    (rate) => new Prisma.Decimal(rate).decimalPlaces() <= 8,
+    'Use at most 8 decimal places',
+  )
+  .refine(
+    (rate) => !new Prisma.Decimal(rate).toDecimalPlaces(8).isZero(),
+    'The rate is too small',
+  );
+
 // Query values always arrive as text. The upper limit keeps the offset within what the database takes.
 export const PageSchema = z.coerce.number().int().min(1).max(1_000_000);
 
