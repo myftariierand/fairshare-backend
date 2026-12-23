@@ -198,6 +198,11 @@ const check = (name: string, got: any, want: any) => {
   check('key too short', (await addTx(a, g, { splits, idempotencyKey: 'abc' })).status, 400);
   check('key too long', (await addTx(a, g, { splits, idempotencyKey: 'x'.repeat(65) })).status, 400);
 
+  console.log('--- description length');
+  check('one character', (await addTx(a, g, { splits, description: 'B' })).status, 201);
+  check('blank once trimmed', (await addTx(a, g, { splits, description: '   ' })).status, 400);
+  check('256 characters', (await addTx(a, g, { splits, description: 'x'.repeat(256) })).status, 400);
+
   console.log('--- empty splits');
   check('refused', (await addTx(a, g, { splits: [] })).status, 400);
 

@@ -10,7 +10,7 @@ import {
   text,
 } from 'src/schema/common';
 
-const DescriptionSchema = text(255, 4);
+const DescriptionSchema = text(255);
 
 const CreateTransactionSchema = z.object({
   // Set by the client once per expense it means to add, so sending it again can't add a second one
