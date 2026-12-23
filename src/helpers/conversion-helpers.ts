@@ -51,3 +51,15 @@ export function toMinorUnit(amount: number, currency: string): number {
   const decimals = decimalsOf(currency);
   return Math.round(amount * Math.pow(10, decimals));
 }
+
+// An amount in another currency, rounded to what that currency uses. Done in decimals so a rate
+// like 0.0062 doesn't pick up float error before rounding.
+export function convertAmount(
+  amount: Prisma.Decimal.Value,
+  rate: Prisma.Decimal.Value,
+  toCurrency: string,
+): Prisma.Decimal {
+  return new Prisma.Decimal(amount)
+    .mul(rate)
+    .toDecimalPlaces(decimalsOf(toCurrency), Prisma.Decimal.ROUND_HALF_UP);
+}

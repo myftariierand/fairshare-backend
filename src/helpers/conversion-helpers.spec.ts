@@ -2,7 +2,12 @@ import { Prisma } from '@prisma/client';
 
 import { AmountSchema } from 'src/schema/common';
 
-import { balanceOf, fitsCurrency, toMinorUnit } from './conversion-helpers';
+import {
+  balanceOf,
+  convertAmount,
+  fitsCurrency,
+  toMinorUnit,
+} from './conversion-helpers';
 
 const split = (userId: string, amount: number) => ({
   userId,
@@ -68,4 +73,16 @@ describe('AmountSchema', () => {
       expect(AmountSchema.safeParse(amount).success).toBe(false);
     },
   );
+});
+
+describe('convertAmount', () => {
+  it.each([
+    [12400, 0.0062, 'EUR', '76.88'],
+    [10, 0.1, 'EUR', '1'],
+    [76.88, 161.29, 'JPY', '12400'],
+    [1.005, 1, 'EUR', '1.01'],
+    [0.01, 0.0001, 'EUR', '0'],
+  ])('%d at %d into %s is %s', (amount, rate, currency, want) => {
+    expect(convertAmount(amount, rate, currency).toString()).toBe(want);
+  });
 });

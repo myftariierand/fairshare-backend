@@ -39,6 +39,10 @@ model Group {
   id             String            @id @default(uuid())
   name           String
   currency       String
+  // Optional second currency to settle up in, e.g. home after a trip. The rate is how much of it one
+  // unit of currency buys. Expenses stay in currency; only settle-up is shown converted.
+  settleCurrency String?
+  settleRate     Decimal?          @db.Decimal(18, 8)
   cover          String?
   inviteToken    String            @unique @default(uuid())
   createdAt      DateTime          @default(now())
@@ -96,6 +100,11 @@ model Transaction {
   paidById       String
   createdById    String
   idempotencyKey String?
+  // On a settlement paid in the group's settle currency: what was handed over, and at what rate.
+  // amount stays in the group currency, so the debt it clears is exact.
+  paidCurrency   String?
+  paidAmount     Decimal?             @db.Decimal(20, 2)
+  paidRate       Decimal?             @db.Decimal(18, 8)
   createdBy      User                 @relation("CreatedBy", fields: [createdById], references: [id])
   group          Group                @relation(fields: [groupId], references: [id], onDelete: Cascade)
   paidBy         User                 @relation("PaidBy", fields: [paidById], references: [id])

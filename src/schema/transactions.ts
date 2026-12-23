@@ -3,7 +3,12 @@ import { createZodDto } from 'nestjs-zod';
 
 import { TransactionCategory } from '@prisma/client';
 
-import { AmountSchema, text } from 'src/schema/common';
+import {
+  AmountSchema,
+  CurrencySchema,
+  RateSchema,
+  text,
+} from 'src/schema/common';
 
 const DescriptionSchema = text(255, 4);
 
@@ -82,6 +87,9 @@ const SettleDebtBodySchema = z.object({
   amount: AmountSchema,
   description: DescriptionSchema,
   paidBy: z.string().uuid(),
+  // Set when the payment was made in the group's settle-up currency, with the rate the client showed,
+  // so a rate changed in the meantime is caught rather than recorded
+  paidIn: z.object({ currency: CurrencySchema, rate: RateSchema }).optional(),
 });
 
 export class SettleDebtBodyDto extends createZodDto(SettleDebtBodySchema) {}

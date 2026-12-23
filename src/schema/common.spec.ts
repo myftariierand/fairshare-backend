@@ -1,4 +1,4 @@
-import { CurrencySchema, PageSchema, text } from './common';
+import { CurrencySchema, PageSchema, RateSchema, text } from './common';
 
 describe('text', () => {
   it('trims before checking the length', () => {
@@ -50,4 +50,21 @@ describe('PageSchema', () => {
   it.each(['-5', '0', '1.5', 'abc', '', '1e30'])('refuses "%s"', (value) => {
     expect(PageSchema.safeParse(value).success).toBe(false);
   });
+});
+
+describe('RateSchema', () => {
+  it.each([
+    ['0.0062', 0.0062],
+    [161.29, 161.29],
+    ['0.00005712', 0.00005712],
+  ])('accepts %s', (rate, want) => {
+    expect(RateSchema.parse(rate)).toBe(want);
+  });
+
+  it.each(['0', '-1', 'abc', '0.000000001', '10000000000'])(
+    'refuses %s',
+    (rate) => {
+      expect(RateSchema.safeParse(rate).success).toBe(false);
+    },
+  );
 });
