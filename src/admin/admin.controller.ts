@@ -5,11 +5,13 @@ import {
   Get,
   Param,
   Patch,
+  Post,
   Query,
   UseGuards,
 } from '@nestjs/common';
 import { AdminService } from 'src/admin/admin.service';
 import { AdminOnlyGuard } from 'src/admin/role.guard';
+import { ImpersonationService } from 'src/auth/impersonation.service';
 
 import { AdminActivitiesQueryDto, UpdateBugReportDto } from 'src/schema/admin';
 import { IdParamsDto } from 'src/schema/common';
@@ -19,7 +21,10 @@ import { UserId } from 'src/users/user.decorator';
 @Controller('admin')
 @UseGuards(AdminOnlyGuard)
 export class AdminController {
-  constructor(private adminService: AdminService) {}
+  constructor(
+    private adminService: AdminService,
+    private impersonationService: ImpersonationService,
+  ) {}
 
   @Get('groups')
   getGroups() {
@@ -49,6 +54,11 @@ export class AdminController {
   @Delete('users/:id')
   deleteUser(@UserId() adminId: string, @Param() { id }: IdParamsDto) {
     return this.adminService.deleteUser(adminId, id);
+  }
+
+  @Post('users/:id/impersonate')
+  impersonateUser(@UserId() adminId: string, @Param() { id }: IdParamsDto) {
+    return this.impersonationService.createTicket(adminId, id);
   }
 
   @Get('bugs')

@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  ForbiddenException,
   Get,
   HttpCode,
   HttpStatus,
@@ -14,6 +15,7 @@ import { AuthGuard } from '@nestjs/passport';
 import { Request, Response } from 'express';
 
 import { AuthService } from 'src/auth/auth.service';
+import { ImpersonationService } from 'src/auth/impersonation.service';
 import { Cookies, Public } from 'src/auth/auth.decorators';
 
 import {
@@ -35,12 +37,20 @@ import { OtpService } from 'src/otp/otp.service';
 import { UsersService } from 'src/users/users.service';
 import { MINUTE, ThrottleByClient, ThrottleByEmail } from 'src/throttling';
 
+// An admin looking at someone's account shouldn't be able to lock them out of it
+const forbidWhileImpersonating = (req: { impersonatedBy?: string }) => {
+  if (req.impersonatedBy) {
+    throw new ForbiddenException('Not allowed while impersonating a user.');
+  }
+};
+
 @Controller('auth')
 export class AuthController {
   constructor(
     private authService: AuthService,
     private otpService: OtpService,
     private usersService: UsersService,
+    private impersonationService: ImpersonationService,
   ) {}
 
   @Public()
@@ -99,6 +109,15 @@ export class AuthController {
     );
   }
 
+  // Public because the ticket is the credential. It was minted by an admin for one user.
+  @Public()
+  @ThrottleByClient(10)
+  @HttpCode(HttpStatus.OK)
+  @Post('impersonate')
+  impersonate(@Body('ticket') ticket: unknown) {
+    return this.impersonationService.redeemTicket(ticket);
+  }
+
   @Get('profile')
   getProfile(@Req() req: { id: string }) {
     return this.authService.getProfile(req.id);
@@ -107,11 +126,13 @@ export class AuthController {
   @ThrottleByClient(10)
   @Post('change-password')
   async changePassword(
-    @Req() req: { id: string },
+    @Req() req: { id: string; impersonatedBy?: string },
     @Cookies('jwt') cookieToken: string,
     @Body()
     { password, newPassword, confirmPassword, refreshToken }: ChangePasswordDto,
   ): Promise<User> {
+    forbidWhileImpersonating(req);
+
     return this.authService.changePassword(
       req.id,
       password,
@@ -125,10 +146,12 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   @Post('delete-account')
   deleteAccount(
-    @Req() req: { id: string },
+    @Req() req: { id: string; impersonatedBy?: string },
     @Body() { password }: DeleteAccountDto,
     @Res({ passthrough: true }) response: Response,
   ) {
+    forbidWhileImpersonating(req);
+
     return this.authService.deleteAccount(req.id, password, response);
   }
 
