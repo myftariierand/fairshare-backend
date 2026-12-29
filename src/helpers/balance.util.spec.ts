@@ -4,12 +4,20 @@ import { BalanceUtil } from './balance.util';
 
 const person = (id: string) => ({ id, name: id.toUpperCase() });
 
+// Each fixture is created a second after the last, so the history has an order
+let created = 0;
+beforeEach(() => {
+  created = 0;
+});
+
 const transaction = (
   type: TransactionType,
   paidById: string,
   splits: [string, number][],
 ) =>
   ({
+    id: `t${String(++created).padStart(3, '0')}`,
+    createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, created)),
     type,
     paidById,
     paidBy: person(paidById),
@@ -99,6 +107,56 @@ describe('BalanceUtil.simplifyBalances', () => {
 
     expect(debts([first, second, paid])).toEqual(debts([second, first, paid]));
     expect(debts([first, second, paid])).toEqual(debts([paid, second, first]));
+  });
+
+  it('leaves the other suggestions alone when one debt is paid in full', () => {
+    // Before the payment: e->k 85.41, a->k 20.16, a->r 53.88, l->r 24.42
+    const history = [
+      expense('k', [
+        ['e', 85.41],
+        ['a', 20.16],
+      ]),
+      expense('r', [
+        ['a', 53.88],
+        ['l', 24.42],
+      ]),
+    ];
+    expect(debts(history)).toEqual([
+      'e->k:85.41',
+      'a->k:20.16',
+      'a->r:53.88',
+      'l->r:24.42',
+    ]);
+
+    expect(debts([...history, payment('e', 'k', 85.41)])).toEqual([
+      'a->k:20.16',
+      'a->r:53.88',
+      'l->r:24.42',
+    ]);
+  });
+
+  it('only lowers the paid pair after a partial payment', () => {
+    const history = [
+      expense('c', [
+        ['a', 50],
+        ['b', 10],
+      ]),
+      expense('d', [['b', 40]]),
+    ];
+    expect(debts(history)).toEqual(['a->c:50', 'b->c:10', 'b->d:40']);
+
+    // Paying 45 of a->c makes b the biggest debtor, but the pairs stay put
+    expect(debts([...history, payment('a', 'c', 45)])).toEqual([
+      'a->c:5',
+      'b->c:10',
+      'b->d:40',
+    ]);
+  });
+
+  it('plans again after a payment that does not fit a suggestion', () => {
+    expect(debts([expense('c', [['a', 10]]), payment('a', 'c', 15)])).toEqual([
+      'c->a:5',
+    ]);
   });
 
   it('adds up decimals exactly', () => {
