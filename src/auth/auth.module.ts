@@ -9,10 +9,18 @@ import { GoogleStrategy } from './google.strategy';
 import { EmailModule } from 'src/email/email.module';
 import { OtpService } from 'src/otp/otp.service';
 import { RefreshTokenService } from 'src/auth/refresh-token.service';
+import { ImpersonationService } from 'src/auth/impersonation.service';
 
 @Module({
   imports: [UsersModule, JwtModule.register({ global: true }), EmailModule],
-  providers: [AuthService, GoogleStrategy, OtpService, RefreshTokenService],
+  providers: [
+    AuthService,
+    GoogleStrategy,
+    OtpService,
+    RefreshTokenService,
+    ImpersonationService,
+  ],
   controllers: [AuthController],
+  exports: [ImpersonationService],
 })
 export class AuthModule {}
